@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 import threading
 
 # ================= CONFIG =================
-BOT_TOKEN = "6205284424:AAErnmhx3P8KgoFN1EzMrQto400uOj3NflQ"
+BOT_TOKEN = "8624893001:AAE3lyn3N-nwK3I6G0pZTEifsoo7iirwcJU"
 ADMIN_ID = 1890133465
 
 API_KEYS = ["5f0c27a375684c", "d8455300b2ec41", "de80f45752044b"]
@@ -22,7 +22,10 @@ DATA_FILE = "data.json"
 def load_data():
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE, "r") as f:
-            return json.load(f)
+            try:
+                return json.load(f)
+            except:
+                return {"approved_users": [], "banned_users": [], "users": {}}
     return {"approved_users": [], "banned_users": [], "users": {}}
 
 def save_data():
@@ -48,6 +51,72 @@ def get_slug(url):
             return parts[index + 1]
     except:
         pass
+    return None
+
+# ================= ETH PRICE (COINGECKO + OTHERS) =================
+async def get_eth_usd(session):
+    # API 1: CoinGecko
+    try:
+        async with session.get("https://api.coingecko.com/api/v3/simple/price?ids=ethereum&vs_currencies=usd", timeout=5) as r:
+            if r.status == 200:
+                res = await r.json()
+                return float(res["ethereum"]["usd"])
+    except: pass
+
+    # API 2: Coinbase
+    try:
+        async with session.get("https://api.coinbase.com/v2/prices/ETH-USD/spot", timeout=5) as r:
+            if r.status == 200:
+                res = await r.json()
+                return float(res["data"]["amount"])
+    except: pass
+
+    # API 3: CryptoCompare
+    try:
+        async with session.get("https://min-api.cryptocompare.com/data/price?fsym=ETH&tsyms=USD", timeout=5) as r:
+            if r.status == 200:
+                res = await r.json()
+                return float(res["USD"])
+    except: pass
+
+    # API 4: Binance
+    try:
+        async with session.get("https://api.binance.com/api/v3/ticker/price?symbol=ETHUSDT", timeout=5) as r:
+            if r.status == 200:
+                res = await r.json()
+                return float(res["price"])
+    except: pass
+    
+    return None
+
+async def fetch_price(session, slug):
+    url = f"https://api.opensea.io/api/v2/collections/{slug}/stats"
+    for key in API_KEYS:
+        try:
+            async with session.get(url, headers={"X-API-KEY": key}, timeout=10) as r:
+                if r.status == 200:
+                    js = await r.json()
+                    return js.get("total", {}).get("floor_price")
+        except: continue
+    return None
+
+async def get_price(session, slug, retries=2):
+    for _ in range(retries):
+        p = await fetch_price(session, slug)
+        if p is not None: return float(p)
+        await asyncio.sleep(1)
+    return None
+
+async def fetch_contract_address(session, slug):
+    url = f"https://api.opensea.io/api/v2/collections/{slug}"
+    for key in API_KEYS:
+        try:
+            async with session.get(url, headers={"X-API-KEY": key}, timeout=10) as r:
+                if r.status == 200:
+                    js = await r.json()
+                    contracts = js.get("contracts", [])
+                    if contracts: return contracts[0].get("address")
+        except: continue
     return None
 
 # ================= ADMIN =================
@@ -144,51 +213,10 @@ def broadcast(msg):
         except: continue
     bot.reply_to(msg, f"✅ Sent to {count} users.")
 
-# ================= PRICE & INFO =================
-async def fetch_price(session, slug):
-    url = f"https://api.opensea.io/api/v2/collections/{slug}/stats"
-    for key in API_KEYS:
-        try:
-            async with session.get(url, headers={"X-API-KEY": key}) as r:
-                if r.status == 200:
-                    js = await r.json()
-                    return js.get("total", {}).get("floor_price")
-        except: continue
-    return None
-
-async def get_price(session, slug, retries=3):
-    for _ in range(retries):
-        try:
-            p = await fetch_price(session, slug)
-            if p is not None: return float(p)
-        except: pass
-        await asyncio.sleep(1)
-    return None
-
-async def get_eth_usd(session):
-    try:
-        async with session.get("https://api.binance.com/api/v3/ticker/price?symbol=ETHUSDT") as r:
-            res = await r.json()
-            return float(res["price"])
-    except: return None
-
-async def fetch_contract_address(session, slug):
-    url = f"https://api.opensea.io/api/v2/collections/{slug}"
-    for key in API_KEYS:
-        try:
-            async with session.get(url, headers={"X-API-KEY": key}) as r:
-                if r.status == 200:
-                    js = await r.json()
-                    contracts = js.get("contracts", [])
-                    if contracts: return contracts[0].get("address")
-        except: continue
-    return None
-
 # ================= COMMANDS =================
 @bot.message_handler(commands=['start'])
 def start(msg):
     uid = str(msg.chat.id)
-    # Collect user name and username to identify them later
     first_name = msg.from_user.first_name or "Unknown"
     username = f"@{msg.from_user.username}" if msg.from_user.username else "No Username"
     
@@ -196,7 +224,6 @@ def start(msg):
         data["users"][uid] = {"collections": {}, "mode": "normal", "info": f"{first_name} ({username})"}
         save_data()
     else:
-        # Update info if user already exists
         data["users"][uid]["info"] = f"{first_name} ({username})"
         save_data()
 
@@ -296,32 +323,48 @@ def set_mode(msg):
 async def monitor():
     async with aiohttp.ClientSession() as session:
         while True:
-            eth = await get_eth_usd(session)
-            for uid, udata in list(data["users"].items()):
-                if not is_approved(uid): continue
-                mode = udata.get("mode", "normal")
-                slugs = list(udata["collections"].keys())
-                tasks = [get_price(session, slug) for slug in slugs]
-                prices = await asyncio.gather(*tasks)
-                for slug, price in zip(slugs, prices):
-                    if price is None: continue
-                    last = udata["collections"][slug].get("last", 0)
-                    change = ((price - last) / last * 100) if last else 0
-                    emoji = "📈" if change > 0 else "📉"
-                    usd = f" (${round(price*eth,2):,})" if price and eth else ""
-                    link = f"https://opensea.io/collection/{slug}"
-                    message = (f"🔔 *{slug}*\n💰 {price} ETH{usd}\n{emoji} {change:+.4f}%\n\n🔗 [View on OpenSea]({link})")
-                    if mode == "spam":
-                        bot.send_message(int(uid), message, parse_mode="Markdown", disable_web_page_preview=True)
-                    elif mode == "normal":
-                        if abs(change) >= ALERT_THRESHOLD:
-                            bot.send_message(int(uid), message, parse_mode="Markdown", disable_web_page_preview=True)
-                    data["users"][uid]["collections"][slug]["last"] = price
+            try:
+                eth = await get_eth_usd(session)
+                for uid, udata in list(data["users"].items()):
+                    if not is_approved(uid): continue
+                    mode = udata.get("mode", "normal")
+                    slugs = list(udata["collections"].keys())
+                    tasks = [get_price(session, slug) for slug in slugs]
+                    prices = await asyncio.gather(*tasks)
+                    for slug, price in zip(slugs, prices):
+                        if price is None: continue
+                        last = udata["collections"][slug].get("last", 0)
+                        
+                        if last == 0:
+                            data["users"][uid]["collections"][slug]["last"] = price
+                            continue
+
+                        change = ((price - last) / last * 100) if last else 0
+                        usd = f" (${round(price*eth,2):,})" if price and eth else ""
+                        
+                        should_alert = False
+                        if mode == "spam":
+                            should_alert = True
+                        elif mode == "normal" and abs(change) >= ALERT_THRESHOLD:
+                            should_alert = True
+
+                        if should_alert:
+                            link = f"https://opensea.io/collection/{slug}"
+                            emoji = "📈" if change > 0 else "📉"
+                            message = (f"🔔 *{slug}*\n💰 {price} ETH{usd}\n{emoji} {change:+.4f}%\n\n🔗 [View on OpenSea]({link})")
+                            try:
+                                bot.send_message(int(uid), message, parse_mode="Markdown", disable_web_page_preview=True)
+                                data["users"][uid]["collections"][slug]["last"] = price
+                            except: pass
                 save_data()
+            except Exception as e:
+                print(f"Monitor Error: {e}")
             await asyncio.sleep(MONITOR_INTERVAL)
 
 def run_async():
-    asyncio.run(monitor())
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    loop.run_until_complete(monitor())
 
 threading.Thread(target=run_async, daemon=True).start()
 bot.infinity_polling()
